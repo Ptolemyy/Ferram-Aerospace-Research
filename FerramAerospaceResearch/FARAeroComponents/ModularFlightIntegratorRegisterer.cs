@@ -55,17 +55,17 @@ namespace FerramAerospaceResearch.FARAeroComponents
         private void Start()
         {
             FARLogger.Info("Modular Flight Integrator function registration started");
-            ModularFlightIntegrator.RegisterUpdateAerodynamicsOverride(UpdateAerodynamics);
-            ModularFlightIntegrator.RegisterUpdateThermodynamicsPre(UpdateThermodynamicsPre);
-            ModularFlightIntegrator.RegisterCalculateAreaExposedOverride(CalculateAreaExposed);
-            ModularFlightIntegrator.RegisterCalculateAreaRadiativeOverride(CalculateAreaRadiative);
-            ModularFlightIntegrator.RegisterGetSunAreaOverride(CalculateSunArea);
-            ModularFlightIntegrator.RegisterGetBodyAreaOverride(CalculateBodyArea);
+            ModularFI.ModularFlightIntegrator.RegisterUpdateAerodynamicsOverride(UpdateAerodynamics);
+            ModularFI.ModularFlightIntegrator.RegisterUpdateThermodynamicsPre(UpdateThermodynamicsPre);
+            ModularFI.ModularFlightIntegrator.RegisterCalculateAreaExposedOverride(CalculateAreaExposed);
+            ModularFI.ModularFlightIntegrator.RegisterCalculateAreaRadiativeOverride(CalculateAreaRadiative);
+            ModularFI.ModularFlightIntegrator.RegisterGetSunAreaOverride(CalculateSunArea);
+            ModularFI.ModularFlightIntegrator.RegisterGetBodyAreaOverride(CalculateBodyArea);
             FARLogger.Info("Modular Flight Integrator function registration complete");
             Destroy(this);
         }
 
-        private static void UpdateThermodynamicsPre(ModularFlightIntegrator fi)
+        private static void UpdateThermodynamicsPre(ModularFI.ModularFlightIntegrator fi)
         {
             bool voxelizationCompleted =
                 (fi.Vessel.vesselModules.Find(module => module is FARVesselAero) as FARVesselAero)?
@@ -103,7 +103,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
             }
         }
 
-        private static void UpdateAerodynamics(ModularFlightIntegrator fi, Part part)
+        private static void UpdateAerodynamics(ModularFI.ModularFlightIntegrator fi, Part part)
         {
             //FIXME Proper model for airbrakes
             if (part.Modules.Contains<ModuleAeroSurface>() ||
@@ -144,7 +144,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
             }
         }
 
-        private static void CalculateLocalDynPresAndAngularDrag(ModularFlightIntegrator fi, Part p)
+        private static void CalculateLocalDynPresAndAngularDrag(ModularFI.ModularFlightIntegrator fi, Part p)
         {
             p.dynamicPressurekPa = p.atmDensity;
             if (fi.CurrentMainBody.ocean && p.submergedPortion > 0)
@@ -183,14 +183,14 @@ namespace FerramAerospaceResearch.FARAeroComponents
                                p.bodyLiftMultiplier;
         }
 
-        private static double CalculateAreaRadiative(ModularFlightIntegrator fi, Part part)
+        private static double CalculateAreaRadiative(ModularFI.ModularFlightIntegrator fi, Part part)
         {
             FARAeroPartModule module = part.Modules.GetModule<FARAeroPartModule>();
             return CalculateAreaRadiative(fi, part, module);
         }
 
         private static double CalculateAreaRadiative(
-            ModularFlightIntegrator fi,
+            ModularFI.ModularFlightIntegrator fi,
             Part part,
             FARAeroPartModule aeroModule
         )
@@ -202,13 +202,13 @@ namespace FerramAerospaceResearch.FARAeroComponents
             return radArea > 0 ? radArea : fi.BaseFICalculateAreaRadiative(part);
         }
 
-        private static double CalculateAreaExposed(ModularFlightIntegrator fi, Part part)
+        private static double CalculateAreaExposed(ModularFI.ModularFlightIntegrator fi, Part part)
         {
             FARAeroPartModule module = part.Modules.GetModule<FARAeroPartModule>();
             return CalculateAreaExposed(fi, part, module);
         }
 
-        private static double CalculateAreaExposed(ModularFlightIntegrator fi, Part part, FARAeroPartModule aeroModule)
+        private static double CalculateAreaExposed(ModularFI.ModularFlightIntegrator fi, Part part, FARAeroPartModule aeroModule)
         {
             if (aeroModule is null)
                 return fi.BaseFICalculateAreaExposed(part);
@@ -222,7 +222,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
             return exposedArea > 0 ? exposedArea : fi.BaseFICalculateAreaExposed(part);
         }
 
-        private static double CalculateSunArea(ModularFlightIntegrator fi, PartThermalData ptd)
+        private static double CalculateSunArea(ModularFI.ModularFlightIntegrator fi, PartThermalData ptd)
         {
             FARAeroPartModule module = ptd.part.Modules.GetModule<FARAeroPartModule>();
 
@@ -233,7 +233,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
             return sunArea > 0 ? sunArea : fi.BaseFIGetSunArea(ptd);
         }
 
-        private static double CalculateBodyArea(ModularFlightIntegrator fi, PartThermalData ptd)
+        private static double CalculateBodyArea(ModularFI.ModularFlightIntegrator fi, PartThermalData ptd)
         {
             FARAeroPartModule module = ptd.part.Modules.GetModule<FARAeroPartModule>();
 
