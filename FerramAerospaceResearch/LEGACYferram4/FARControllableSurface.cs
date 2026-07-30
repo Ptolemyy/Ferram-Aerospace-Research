@@ -122,6 +122,29 @@ namespace ferram4
                        stepIncrement = 0.5f)]
         public float maxdeflect = 15;
 
+        [KSPField(guiName = "FARCtrlSurfDirectControl",
+                  isPersistant = false,
+                  guiActiveEditor = false,
+                  guiActive = true),
+         UI_Toggle(affectSymCounterparts = UI_Scene.All,
+                   scene = UI_Scene.All,
+                   enabledText = "FARCtrlSurfFlapActive",
+                   disabledText = "FARCtrlSurfFlapInActive")]
+        public bool directControl;
+
+        [KSPField(guiName = "FARCtrlSurfDirectDeflection",
+                  isPersistant = false,
+                  guiActiveEditor = false,
+                  guiActive = false),
+         UI_FloatRange(affectSymCounterparts = UI_Scene.All,
+                       maxValue = 40,
+                       minValue = -40,
+                       scene = UI_Scene.All,
+                       stepIncrement = 0.5f)]
+        public float deployAngle;
+
+        private bool prevDirectControl = true;
+
         // ReSharper disable once ConvertToConstant.Local
         // ReSharper disable once FieldCanBeMadeReadOnly.Local
         [KSPField(guiName = "FARCtrlSurfFlapSpoiler", guiActiveEditor = true, guiActive = true),
@@ -237,6 +260,8 @@ namespace ferram4
         private double AoAcurrentFlap;    // current deflection due to flap/spoiler deployment
         private double AoAoffset;         // total current deflection
 
+        public double CurrentDeflection => AoAoffset;
+
         private double lastAoAoffset;
         private Vector3d deflectedNormal = Vector3d.forward;
         public bool brake;
@@ -333,6 +358,12 @@ namespace ferram4
 
         private void CheckFieldVisibility()
         {
+            if (directControl != prevDirectControl)
+            {
+                Fields["deployAngle"].guiActive = directControl;
+                prevDirectControl = directControl;
+            }
+
             if (showStdCtrl != prevStdCtrl)
             {
                 Fields["pitchaxis"].guiActiveEditor = showStdCtrl;
@@ -499,18 +530,33 @@ namespace ferram4
                     UpdateMovableSection();
                 }
 
-                bool process = part.isControllable || justStarted && isFlap;
+                bool process = directControl || part.isControllable || justStarted && isFlap;
 
                 if (movableSection is not null && process && part.Rigidbody)
                 {
-                    // Set member vars for desired AoA
-                    if (isSpoiler)
-                        AoAOffsetFromSpoilerDeflection();
+                    if (directControl)
+                    {
+                        double limit = Math.Abs(maxdeflect);
+                        double requested = ((double)deployAngle).Clamp(-limit, limit);
+                        deployAngle = (float)requested;
+                        AoAdesiredControl = requested;
+                        AoAcurrentControl = requested;
+                        AoAdesiredFlap = 0;
+                        AoAcurrentFlap = 0;
+                        AoAoffset = requested;
+                    }
                     else
-                        AoAOffsetFromFlapDeflection();
-                    AoAOffsetFromControl();
-                    //DaMichel: put deflection change here so that AoAOffsetFromControlInput does only the thing which the name suggests
-                    ChangeDeflection();
+                    {
+                        // Set member vars for desired AoA
+                        if (isSpoiler)
+                            AoAOffsetFromSpoilerDeflection();
+                        else
+                            AoAOffsetFromFlapDeflection();
+                        AoAOffsetFromControl();
+                        //DaMichel: put deflection change here so that AoAOffsetFromControlInput does only the thing which the name suggests
+                        ChangeDeflection();
+                        deployAngle = (float)AoAoffset;
+                    }
                     DeflectionAnimation();
                 }
             }

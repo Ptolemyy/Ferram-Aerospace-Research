@@ -557,16 +557,23 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI
                 PartModule deployModule = FindModuleByTypeName(part, "ModuleDeployableAero");
                 ModuleAnimateGeneric animation = part.Modules.GetModule<ModuleAnimateGeneric>();
                 ModuleControlSurface surface = part.Modules.GetModule<ModuleControlSurface>();
-                if (!namedGridFin && (deployModule == null || animation == null || surface == null))
+                FARControllableSurface farSurface = part.Modules.GetModule<FARControllableSurface>();
+                if (!namedGridFin &&
+                    (deployModule == null || animation == null || surface == null && farSurface == null))
                     continue;
 
                 finParts.Add(part);
                 bool isMoving = animation != null && animation.IsMoving();
                 moving |= isMoving;
+                double currentAngle = farSurface != null
+                                          ? farSurface.CurrentDeflection
+                                          : surface != null ? surface.currentDeployAngle : double.NaN;
                 signature.Append(part.persistentId).Append(':')
                          .Append(animation != null ? animation.animTime.ToString("G6", CultureInfo.InvariantCulture) : "missing")
                          .Append(':').Append(isMoving).Append(':')
-                         .Append(surface != null ? surface.currentDeployAngle.ToString("G6", CultureInfo.InvariantCulture) : "missing")
+                         .Append(!double.IsNaN(currentAngle)
+                                     ? currentAngle.ToString("G6", CultureInfo.InvariantCulture)
+                                     : "missing")
                          .Append(':').Append(surface != null && surface.deploy).Append(';');
             }
 
@@ -699,6 +706,7 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI
                 PartModule deployModule = FindModuleByTypeName(part, "ModuleDeployableAero");
                 ModuleAnimateGeneric fallbackAnimation = part.Modules.GetModule<ModuleAnimateGeneric>();
                 ModuleControlSurface surface = part.Modules.GetModule<ModuleControlSurface>();
+                FARControllableSurface farSurface = part.Modules.GetModule<FARControllableSurface>();
                 if (!namedGridFin)
                     continue;
 
@@ -720,8 +728,12 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI
                                Math.Abs(deployScalar - deployTarget) <= 0.01,
                     animationMoving = animation != null && animation.IsMoving(),
                     stockDeploy = surface != null && surface.deploy,
-                    currentAngleDeg = surface != null ? surface.currentDeployAngle : double.NaN,
-                    authorityDeg = surface != null ? surface.ctrlSurfaceRange : double.NaN
+                    currentAngleDeg = farSurface != null
+                                          ? farSurface.CurrentDeflection
+                                          : surface != null ? surface.currentDeployAngle : double.NaN,
+                    authorityDeg = farSurface != null
+                                       ? Math.Abs(farSurface.maxdeflect)
+                                       : surface != null ? surface.ctrlSurfaceRange : double.NaN
                 };
                 state.gridFins.Add(fin);
             }
