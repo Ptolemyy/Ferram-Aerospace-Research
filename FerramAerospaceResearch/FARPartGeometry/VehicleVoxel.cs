@@ -113,6 +113,118 @@ namespace FerramAerospaceResearch.FARPartGeometry
 
         public double Volume { get; private set; }
 
+        internal VoxelGridExportData CaptureExportData(Matrix4x4 voxelLocalToRoot)
+        {
+            Vector3 originRoot = voxelLocalToRoot.MultiplyPoint3x4(LocalLowerRightCorner);
+            Vector3 axisXRoot = voxelLocalToRoot.MultiplyVector(Vector3.right).normalized;
+            Vector3 axisYRoot = voxelLocalToRoot.MultiplyVector(Vector3.up).normalized;
+            Vector3 axisZRoot = voxelLocalToRoot.MultiplyVector(Vector3.forward).normalized;
+            var data = new VoxelGridExportData
+            {
+                elementSize = ElementSize,
+                originRoot = new[] {(double)originRoot.x, originRoot.y, originRoot.z},
+                axesRoot = new[]
+                {
+                    new[] {(double)axisXRoot.x, axisXRoot.y, axisXRoot.z},
+                    new[] {(double)axisYRoot.x, axisYRoot.y, axisYRoot.z},
+                    new[] {(double)axisZRoot.x, axisZRoot.y, axisZRoot.z}
+                },
+                dimensions = new[] {xCellLength, yCellLength, zCellLength},
+                totalVoxelCount = xCellLength * yCellLength * zCellLength,
+                occupancyRle = new List<int[]>(),
+                activeVoxels = new List<VoxelCellExportData>()
+            };
+
+            int previousOccupied = -1;
+            int runLength = 0;
+            double faceArea = ElementSize * ElementSize;
+            for (int k = 0; k < zCellLength; k++)
+                for (int j = 0; j < yCellLength; j++)
+                    for (int i = 0; i < xCellLength; i++)
+                    {
+                        VoxelChunk chunk = GetVoxelChunk(i, j, k);
+                        PartSizePair pair = chunk?.GetVoxelPartSizePairGlobalIndex(i + j * 8 + k * 64);
+                        bool occupied = pair != null && pair.GetSize() > 0;
+                        int occupiedValue = occupied ? 1 : 0;
+                        if (occupiedValue == previousOccupied)
+                        {
+                            runLength++;
+                        }
+                        else
+                        {
+                            if (runLength > 0)
+                                data.occupancyRle.Add(new[] {previousOccupied, runLength});
+                            previousOccupied = occupiedValue;
+                            runLength = 1;
+                        }
+
+                        if (!occupied)
+                            continue;
+
+                        var areas = new double[6];
+                        int mask = 0;
+                        if (i + 1 >= xCellLength || !VoxelPointExistsAtPos(i + 1, j, k))
+                        {
+                            areas[0] = faceArea;
+                            mask |= 1;
+                        }
+                        if (i - 1 < 0 || !VoxelPointExistsAtPos(i - 1, j, k))
+                        {
+                            areas[1] = faceArea;
+                            mask |= 2;
+                        }
+                        if (j + 1 >= yCellLength || !VoxelPointExistsAtPos(i, j + 1, k))
+                        {
+                            areas[2] = faceArea;
+                            mask |= 4;
+                        }
+                        if (j - 1 < 0 || !VoxelPointExistsAtPos(i, j - 1, k))
+                        {
+                            areas[3] = faceArea;
+                            mask |= 8;
+                        }
+                        if (k + 1 >= zCellLength || !VoxelPointExistsAtPos(i, j, k + 1))
+                        {
+                            areas[4] = faceArea;
+                            mask |= 16;
+                        }
+                        if (k - 1 < 0 || !VoxelPointExistsAtPos(i, j, k - 1))
+                        {
+                            areas[5] = faceArea;
+                            mask |= 32;
+                        }
+
+                        Part part = pair.part;
+                        Vector3 centerRoot = voxelLocalToRoot.MultiplyPoint3x4(
+                            LocalLowerRightCorner + new Vector3d(i, j, k) * ElementSize);
+                        Vector3 normalAreaRoot = voxelLocalToRoot.MultiplyVector(
+                            new Vector3((float)(areas[0] - areas[1]),
+                                        (float)(areas[2] - areas[3]),
+                                        (float)(areas[4] - areas[5])));
+                        data.activeVoxels.Add(new VoxelCellExportData
+                        {
+                            linearIndex = i + xCellLength * (j + yCellLength * k),
+                            gridIndex = new[] {i, j, k},
+                            centerRoot = new[] {(double)centerRoot.x, centerRoot.y, centerRoot.z},
+                            occupancyFraction = pair.GetSize(),
+                            partPersistentId = part != null ? part.persistentId : 0,
+                            exposedFaceMask = mask,
+                            exposedFaceAreas = areas,
+                            surfaceNormalAreaRoot = new[]
+                            {
+                                (double)normalAreaRoot.x,
+                                normalAreaRoot.y,
+                                normalAreaRoot.z
+                            }
+                        });
+                    }
+
+            if (runLength > 0)
+                data.occupancyRle.Add(new[] {previousOccupied, runLength});
+            data.activeVoxelCount = data.activeVoxels.Count;
+            return data;
+        }
+
         public static void VoxelSetup()
         {
             lock (clearedChunks)

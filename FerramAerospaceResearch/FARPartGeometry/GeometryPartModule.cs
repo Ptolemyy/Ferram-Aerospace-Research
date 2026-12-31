@@ -144,6 +144,10 @@ namespace FerramAerospaceResearch.FARPartGeometry
             }
         }
 
+        // Incremented on the Unity thread; a retained export rejects a
+        // rebuild whose mesh input changed while the worker was reading it.
+        internal int ExportGeometryVersion { get; private set; }
+
         public bool Ready
         {
             get { return _ready && _started && _sceneSetup; }
@@ -317,6 +321,7 @@ namespace FerramAerospaceResearch.FARPartGeometry
 
         public void ClearMeshData()
         {
+            ++ExportGeometryVersion;
             meshDataList = null;
             _ready = false;
         }
@@ -333,6 +338,7 @@ namespace FerramAerospaceResearch.FARPartGeometry
 
         internal void RebuildAllMeshData()
         {
+            ++ExportGeometryVersion;
             if (!(HighLogic.LoadedSceneIsFlight || HighLogic.LoadedSceneIsEditor))
                 return;
 
@@ -696,6 +702,7 @@ namespace FerramAerospaceResearch.FARPartGeometry
 
         public void UpdateTransformMatrixList(Matrix4x4 worldToVesselMatrix)
         {
+            ++ExportGeometryVersion;
             if (meshDataList != null)
             {
                 _ready = false;

@@ -75,7 +75,7 @@
     </Reference>
     <Reference Include="System" />
     <Reference Include="Unity.Mathematics">
-      <HintPath>C:\Zaidimai\KSP 1.12\GameData\000_KSPBurst\Plugins\Unity.Mathematics.dll</HintPath>
+      <HintPath>$(KSP_DIR_BUILD)\GameData\000_KSPBurst\Plugins\Unity.Mathematics.dll</HintPath>
     </Reference>
     <Reference Include="UnityEngine, Version=0.0.0.0, Culture=neutral, processorArchitecture=MSIL">
       <SpecificVersion>False</SpecificVersion>
@@ -93,6 +93,9 @@
     <Reference Include="UnityEngine.IMGUIModule">
       <HintPath>$(KSP_DIR_BUILD)\$(KSP_DATA_DIRNAME)\Managed\UnityEngine.IMGUIModule.dll</HintPath>
     </Reference>
+    <Reference Include="UnityEngine.JSONSerializeModule">
+      <HintPath>$(KSP_DIR_BUILD)\$(KSP_DATA_DIRNAME)\Managed\UnityEngine.JSONSerializeModule.dll</HintPath>
+    </Reference>
     <Reference Include="UnityEngine.InputLegacyModule">
       <HintPath>$(KSP_DIR_BUILD)\$(KSP_DATA_DIRNAME)\Managed\UnityEngine.InputLegacyModule.dll</HintPath>
     </Reference>
@@ -109,6 +112,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="FARAeroComponents\DummyAirstreamShield.cs" />
+    <Compile Include="FARAeroComponents\FlightWingFixedExport.cs" />
     <Compile Include="FARAeroComponents\FlightForceContext.cs" />
     <Compile Include="FARAeroComponents\ModularFlightIntegratorRegisterer.cs" />
     <Compile Include="FARAeroComponents\SimulatedForceContext.cs" />
@@ -158,6 +162,7 @@
     <Compile Include="FARAeroComponents\FARAeroSection.cs" />
     <Compile Include="FARAeroComponents\FARVesselAero.cs" />
     <Compile Include="FARAeroComponents\VehicleAerodynamics.cs" />
+    <Compile Include="FARAeroComponents\VoxelFixedExport.cs" />
     <Compile Include="FARAeroUtil.cs" />
     <Compile Include="LEGACYferram4\FARBaseAerodynamics.cs" />
     <Compile Include="LEGACYferram4\FARCenterQuery.cs" />
@@ -190,6 +195,7 @@
     <Compile Include="FARPartGeometry\MeshData.cs" />
     <Compile Include="FARPartGeometry\PartGeometryExtensions.cs" />
     <Compile Include="FARPartGeometry\VehicleVoxel.cs" />
+    <Compile Include="FARPartGeometry\VoxelExportData.cs" />
     <Compile Include="FARPartGeometry\VoxelCrossSection.cs" />
     <Compile Include="FARPartGeometry\VoxelChunk.cs" />
     <Compile Include="LEGACYferram4\FARPartModule.cs" />

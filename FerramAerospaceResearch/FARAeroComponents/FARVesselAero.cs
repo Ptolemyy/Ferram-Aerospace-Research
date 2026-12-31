@@ -42,8 +42,12 @@ Copyright 2022, Michael Ferrara, aka Ferram4
 	http://forum.kerbalspaceprogram.com/threads/60863
  */
 
+using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using ferram4;
+using FerramAerospaceResearch.FARGUI.FAREditorGUI;
 using FerramAerospaceResearch.FARGUI.FARFlightGUI;
 using FerramAerospaceResearch.FARPartGeometry;
 using FerramAerospaceResearch.FARThreading;
@@ -69,8 +73,14 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
     public class FARVesselAero : VesselModule
     {
+        private const float FlightVoxelExportTimeoutSeconds = 30f;
+
         private FlightGUI _flightGUI;
         private int _voxelCount;
+        private string _pendingVoxelExportPath;
+        private float _voxelExportRequestedAt;
+        private int _voxelExportRetryCount;
+        private const int MaxVoxelExportRetries = 8;
 
         private List<GeometryPartModule> _currentGeoModules;
         private int geoModulesReady;
@@ -94,6 +104,8 @@ namespace FerramAerospaceResearch.FARAeroComponents
         {
             get { return _vehicleAero; }
         }
+
+        internal bool FlightVoxelExportPending => !string.IsNullOrEmpty(_pendingVoxelExportPath);
 
         public double Length
         {
@@ -201,6 +213,8 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 return;
             if (_vehicleAero.CalculationCompleted)
             {
+                bool completeVoxelExport =
+                    FlightVoxelExportPending && _vehicleAero.RetainedVoxelReadyForExport;
                 _vehicleAero.GetNewAeroData(out _currentAeroModules,
                                             out _unusedAeroModules,
                                             out _currentAeroSections,
@@ -226,7 +240,14 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 }
 
                 _vesselIntakeRamDrag.UpdateAeroData(_currentAeroModules);
+
+                if (completeVoxelExport)
+                    CompleteFlightVoxelFixedExport();
             }
+
+            if (FlightVoxelExportPending &&
+                Time.realtimeSinceStartup - _voxelExportRequestedAt > FlightVoxelExportTimeoutSeconds)
+                CancelFlightVoxelFixedExport("FAR Flight VoxelFixed export timed out.", true);
 
             if (FlightGlobals.ready && _currentAeroSections != null && vessel)
                 CalculateAndApplyVesselAeroProperties();
@@ -411,6 +432,210 @@ namespace FerramAerospaceResearch.FARAeroComponents
             _recalcGeoModules |= recalcGeoModules;
         }
 
+        internal string RequestFlightVoxelFixedExport()
+        {
+            if (FlightVoxelExportPending)
+                return _pendingVoxelExportPath;
+
+            bool retained = false;
+            try
+            {
+                if (!HighLogic.LoadedSceneIsFlight)
+                    throw new InvalidOperationException("Flight VoxelFixed export is only available in flight.");
+                if (_vehicleAero == null || vessel == null || !vessel.loaded)
+                    throw new InvalidOperationException("The FAR vessel model is not ready.");
+                if (vessel.rootPart == null || vessel.rootPart.partTransform == null)
+                    throw new InvalidOperationException("The vessel root part is not available.");
+
+                string path = CreateFlightFixedExportPath("voxel_fixed");
+
+                _pendingVoxelExportPath = path;
+                _voxelExportRequestedAt = Time.realtimeSinceStartup;
+                _voxelExportRetryCount = 0;
+                _vehicleAero.RetainNextVoxelForExport();
+                retained = true;
+                RequestUpdateVoxel(true);
+
+                Debug.Log("[FAR] Flight VoxelFixed export requested -> " + path);
+                ScreenMessages.PostScreenMessage("FAR Flight VoxelFixed export requested",
+                                                 4f,
+                                                 ScreenMessageStyle.UPPER_CENTER);
+                return path;
+            }
+            catch (Exception e)
+            {
+                if (retained)
+                    _vehicleAero?.ReleaseRetainedVoxelForExport();
+                _pendingVoxelExportPath = null;
+                Debug.LogError("[FAR] Flight VoxelFixed export request failed: " + e);
+                ScreenMessages.PostScreenMessage("FAR Flight VoxelFixed export failed: " + e.Message,
+                                                 6f,
+                                                 ScreenMessageStyle.UPPER_CENTER);
+                return null;
+            }
+        }
+
+        internal string ExportFlightWingFixedJson()
+        {
+            try
+            {
+                string payload = FlightWingFixedExport.Capture(vessel);
+                string path = CreateFlightFixedExportPath("wing_fixed");
+                using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
+                using (var writer = new StreamWriter(stream))
+                    writer.Write(payload);
+                Debug.Log("[FAR] Flight WingFixed exported -> " + path);
+                ScreenMessages.PostScreenMessage("FAR Flight WingFixed exported: " + Path.GetFileName(path),
+                                                 5f, ScreenMessageStyle.UPPER_CENTER);
+                return path;
+            }
+            catch (Exception e)
+            {
+                Debug.LogError("[FAR] Flight WingFixed export failed: " + e);
+                ScreenMessages.PostScreenMessage("FAR Flight WingFixed export failed: " + e.Message,
+                                                 6f, ScreenMessageStyle.UPPER_CENTER);
+                return null;
+            }
+        }
+
+        internal string ExportFlightFinFixedJson()
+        {
+            try
+            {
+                if (!HighLogic.LoadedSceneIsFlight)
+                    throw new InvalidOperationException("Flight FinFixed export is only available in flight.");
+                if (_vehicleAero == null || vessel == null || !vessel.loaded)
+                    throw new InvalidOperationException("The FAR vessel model is not ready.");
+                Part rootPart = vessel.rootPart;
+                if (rootPart == null || rootPart.partTransform == null)
+                    throw new InvalidOperationException("The vessel root part is not available.");
+
+                string path = CreateFlightFixedExportPath("fin_fixed");
+                Vector3d referenceComRoot =
+                    rootPart.partTransform.InverseTransformPoint(vessel.CoM);
+                StaticAnalysisGraphGUI.WriteFinFixedJson(
+                    path,
+                    vessel.vesselName ?? vessel.name ?? "vessel",
+                    rootPart,
+                    vessel.parts,
+                    vessel.GetTotalMass() * 1000.0,
+                    referenceComRoot);
+                Debug.Log("[FAR] Flight FinFixed exported -> " + path);
+                ScreenMessages.PostScreenMessage(
+                    "FAR Flight FinFixed exported: " + Path.GetFileName(path),
+                    5f,
+                    ScreenMessageStyle.UPPER_CENTER);
+                return path;
+            }
+            catch (Exception e)
+            {
+                Debug.LogError("[FAR] Flight FinFixed export failed: " + e);
+                ScreenMessages.PostScreenMessage(
+                    "FAR Flight FinFixed export failed: " + e.Message,
+                    6f,
+                    ScreenMessageStyle.UPPER_CENTER);
+                return null;
+            }
+        }
+
+        private string CreateFlightFixedExportPath(string kind)
+        {
+            string directory = Path.Combine(KSPUtil.ApplicationRootPath, "FAR_sweeps");
+            Directory.CreateDirectory(directory);
+            string vesselName =
+                KSPUtil.SanitizeFilename(vessel.vesselName ?? vessel.name ?? "vessel");
+            if (string.IsNullOrWhiteSpace(vesselName))
+                vesselName = "vessel";
+            string stem = "flight_" + vesselName + "_" +
+                          DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) +
+                          "_" + kind;
+            string path = Path.Combine(directory, stem + ".json");
+            int suffix = 2;
+            while (File.Exists(path))
+                path = Path.Combine(directory, stem + "_" + suffix++ + ".json");
+            return path;
+        }
+
+        private void CompleteFlightVoxelFixedExport()
+        {
+            string path = _pendingVoxelExportPath;
+            bool retryAfterRebuild = false;
+            try
+            {
+                Part rootPart = vessel?.rootPart;
+                if (rootPart == null || rootPart.partTransform == null)
+                    throw new InvalidOperationException("The vessel root part is not available.");
+
+                Vector3d referenceComRoot = rootPart.partTransform.InverseTransformPoint(vessel.CoM);
+                _vehicleAero.WriteVoxelFixedJson(path,
+                                                 vessel.vesselName,
+                                                 rootPart,
+                                                 vessel.GetTotalMass() * 1000.0,
+                                                 referenceComRoot,
+                                                 vessel.parts);
+                Debug.Log("[FAR] Flight VoxelFixed exported -> " + path);
+                ScreenMessages.PostScreenMessage("FAR Flight VoxelFixed exported: " + Path.GetFileName(path),
+                                                 5f,
+                                                 ScreenMessageStyle.UPPER_CENTER);
+            }
+            catch (Exception e)
+            {
+                bool sectionsChanged = e.Message != null &&
+                                       e.Message.IndexOf(
+                                           "aero sections changed during VoxelFixed export",
+                                           StringComparison.Ordinal) >= 0;
+                if (sectionsChanged && _voxelExportRetryCount < MaxVoxelExportRetries)
+                {
+                    ++_voxelExportRetryCount;
+                    retryAfterRebuild = true;
+                    Debug.LogWarning(
+                        "[FAR] Flight VoxelFixed export raced an aero rebuild; " +
+                        "retry " + _voxelExportRetryCount + "/" +
+                        MaxVoxelExportRetries + ".");
+                    // Release the retained object before requesting another
+                    // rebuild.  RetainNextVoxelForExport then pins the next
+                    // completed voxel model, while the pending path remains
+                    // unchanged for the next completion callback.
+                    _vehicleAero?.ReleaseRetainedVoxelForExport();
+                    _vehicleAero?.RetainNextVoxelForExport();
+                    _voxelExportRequestedAt = Time.realtimeSinceStartup;
+                    RequestUpdateVoxel(true);
+                }
+                else
+                {
+                    Debug.LogError("[FAR] Flight VoxelFixed export failed: " + e);
+                    ScreenMessages.PostScreenMessage("FAR Flight VoxelFixed export failed: " + e.Message,
+                                                     6f,
+                                                     ScreenMessageStyle.UPPER_CENTER);
+                }
+            }
+            finally
+            {
+                if (!retryAfterRebuild)
+                {
+                    _vehicleAero?.ReleaseRetainedVoxelForExport();
+                    _pendingVoxelExportPath = null;
+                    _voxelExportRetryCount = 0;
+                }
+            }
+        }
+
+        private void CancelFlightVoxelFixedExport(string message, bool notifyUser)
+        {
+            if (!FlightVoxelExportPending)
+                return;
+
+            _vehicleAero?.ReleaseRetainedVoxelForExport();
+            _pendingVoxelExportPath = null;
+            _voxelExportRetryCount = 0;
+            if (string.IsNullOrEmpty(message))
+                return;
+
+            Debug.LogError("[FAR] " + message);
+            if (notifyUser)
+                ScreenMessages.PostScreenMessage(message, 6f, ScreenMessageStyle.UPPER_CENTER);
+        }
+
         public void VesselUpdate(bool recalcGeoModules)
         {
             if (vessel == null)
@@ -531,6 +756,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
         public override void OnUnloadVessel()
         {
+            CancelFlightVoxelFixedExport(null, false);
             Unsubscribe();
 
             base.OnUnloadVessel();
@@ -538,6 +764,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
         private void OnDestroy()
         {
+            CancelFlightVoxelFixedExport(null, false);
             Unsubscribe();
             DisableModule();
         }

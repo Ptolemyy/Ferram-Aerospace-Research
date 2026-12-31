@@ -88,6 +88,25 @@ namespace FerramAerospaceResearch
             }
         }
 
+        internal double[][] ExportPolynomialSegments()
+        {
+            var result = new double[sections.Length][];
+            for (int i = 0; i < sections.Length; i++)
+            {
+                CubicSection section = sections[i];
+                result[i] = new[]
+                {
+                    section.lowerLim,
+                    section.upperLim,
+                    section.a,
+                    section.b,
+                    section.c,
+                    section.d
+                };
+            }
+            return result;
+        }
+
         // ReSharper disable once UnusedMember.Global
         public void Scale(double scalar)
         {
@@ -124,6 +143,14 @@ namespace FerramAerospaceResearch
 
                 sections[i] = tmpSection;
             }
+        }
+
+        internal FARFloatCurve Clone()
+        {
+            var result = new FARFloatCurve(controlPoints.Length);
+            Array.Copy(controlPoints, result.controlPoints, controlPoints.Length);
+            Array.Copy(sections, result.sections, sections.Length);
+            return result;
         }
 
         private struct CubicSection

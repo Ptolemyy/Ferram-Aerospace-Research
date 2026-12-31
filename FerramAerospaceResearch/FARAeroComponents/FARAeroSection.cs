@@ -95,6 +95,28 @@ namespace FerramAerospaceResearch.FARAeroComponents
             return section;
         }
 
+        // Snapshot an unmerged section before VehicleAerodynamics combines it
+        // with neighboring slices.  The clone keeps the exact FAR curves,
+        // section parameters and per-part transforms for offline replay.
+        internal FARAeroSection CloneForExport()
+        {
+            var result = CreateNewAeroSection();
+            result.xForcePressureAoA0 = xForcePressureAoA0.Clone();
+            result.xForcePressureAoA180 = xForcePressureAoA180.Clone();
+            result.xForceSkinFriction = xForceSkinFriction.Clone();
+            result.potentialFlowNormalForce = potentialFlowNormalForce;
+            result.viscCrossflowDrag = viscCrossflowDrag;
+            result.flatnessRatio = flatnessRatio;
+            result.invFlatnessRatio = invFlatnessRatio;
+            result.hypersonicMomentForward = hypersonicMomentForward;
+            result.hypersonicMomentBackward = hypersonicMomentBackward;
+            result.diameter = diameter;
+            result.mergeFactor = mergeFactor;
+            result.worldNormalVector = worldNormalVector;
+            result.partData = new List<PartData>(partData);
+            return result;
+        }
+
         public struct PartData
         {
             public FARAeroPartModule aeroModule;
@@ -287,6 +309,85 @@ namespace FerramAerospaceResearch.FARAeroComponents
         {
             partData.Clear();
             handledAeroModulesIndexDict.Clear();
+        }
+
+        internal VoxelAeroSectionExportData CaptureExportData(Transform rootTransform)
+        {
+            return CaptureExportData(rootTransform.worldToLocalMatrix);
+        }
+
+        internal VoxelAeroSectionExportData CaptureExportData(Matrix4x4 worldToRootMatrix)
+        {
+            return CaptureExportData(worldToRootMatrix, null);
+        }
+
+        internal VoxelAeroSectionExportData CaptureExportData(
+            Matrix4x4 worldToRootMatrix,
+            IReadOnlyDictionary<FARAeroPartModule, VoxelPartExportFrame> frozenParts)
+        {
+            var exportedParts = new List<VoxelAeroPartDataExportData>(partData.Count);
+            foreach (PartData data in partData)
+            {
+                if (frozenParts != null)
+                {
+                    // Do not dereference live Part/Transform objects here.
+                    // All geometry is mapped through the rebuild-start frame.
+                    if (data.aeroModule is null
+                        || !frozenParts.TryGetValue(data.aeroModule, out VoxelPartExportFrame frame))
+                        throw new InvalidOperationException(
+                            "FAR aero sections changed during VoxelFixed export: missing captured part.");
+                    exportedParts.Add(frame.Export(data.centroidPartSpace,
+                        data.xRefVectorPartSpace, data.nRefVectorPartSpace, data.dragFactor));
+                    continue;
+                }
+                Part part = data.aeroModule?.part;
+                if (part == null || part.partTransform == null)
+                    continue;
+
+                // Export the geometric centroid.  The flight path applies
+                // force at this point and builds the torque arm internally as
+                // centroidPartSpace - CoMOffset.  The offline solver then
+                // combines this fixed geometric point with the live part COM.
+                Vector3 applicationWorld = part.partTransform.TransformPoint(data.centroidPartSpace);
+                Vector3 xReferenceWorld = part.partTransform.TransformDirection(data.xRefVectorPartSpace);
+                Vector3 normalReferenceWorld = part.partTransform.TransformDirection(data.nRefVectorPartSpace);
+                bool controllableGridFin = part.Modules.Contains<FARControllableSurface>()
+                                            && (part.name ?? "").IndexOf("grid", StringComparison.OrdinalIgnoreCase) >= 0
+                                            && (part.partInfo?.title ?? "").IndexOf("fin", StringComparison.OrdinalIgnoreCase) >= 0;
+                exportedParts.Add(new VoxelAeroPartDataExportData
+                {
+                    persistentId = part.persistentId,
+                    component = controllableGridFin ? "controllable_fin" : "body",
+                    applicationPointRoot = VectorArray(worldToRootMatrix.MultiplyPoint3x4(applicationWorld)),
+                    xReferenceRoot = VectorArray(worldToRootMatrix.MultiplyVector(xReferenceWorld).normalized),
+                    normalReferenceRoot = VectorArray(
+                        worldToRootMatrix.MultiplyVector(normalReferenceWorld).normalized),
+                    dragFactor = data.dragFactor
+                });
+            }
+
+            return new VoxelAeroSectionExportData
+            {
+                potentialFlowNormalForce = potentialFlowNormalForce,
+                viscousCrossflowDrag = viscCrossflowDrag,
+                flatnessRatio = flatnessRatio,
+                inverseFlatnessRatio = invFlatnessRatio,
+                hypersonicMomentForward = hypersonicMomentForward,
+                hypersonicMomentBackward = hypersonicMomentBackward,
+                diameter = diameter,
+                mergeFactor = mergeFactor,
+                normalRoot = VectorArray(
+                    worldToRootMatrix.MultiplyVector(worldNormalVector).normalized),
+                pressureForwardCurve = xForcePressureAoA0.ExportPolynomialSegments(),
+                pressureBackwardCurve = xForcePressureAoA180.ExportPolynomialSegments(),
+                skinFrictionCurve = xForceSkinFriction.ExportPolynomialSegments(),
+                parts = exportedParts.ToArray()
+            };
+        }
+
+        private static double[] VectorArray(Vector3 value)
+        {
+            return new[] {(double)value.x, value.y, value.z};
         }
 
         internal interface IForceContext

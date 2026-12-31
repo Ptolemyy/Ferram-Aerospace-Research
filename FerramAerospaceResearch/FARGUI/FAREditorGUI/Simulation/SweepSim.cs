@@ -42,6 +42,7 @@ Copyright 2022, Michael Ferrara, aka Ferram4
 	http://forum.kerbalspaceprogram.com/threads/60863
  */
 
+using System.Collections.Generic;
 using KSP.Localization;
 
 namespace FerramAerospaceResearch.FARGUI.FAREditorGUI.Simulation
@@ -49,6 +50,7 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI.Simulation
     internal class SweepSim
     {
         private readonly InstantConditionSim _instantCondition;
+        private readonly List<double[]> _lastPitchMomentRows = new List<double[]>();
 
         public SweepSim(InstantConditionSim instantConditionSim)
         {
@@ -58,6 +60,111 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI.Simulation
         public bool IsReady()
         {
             return _instantCondition.Ready;
+        }
+
+        // Reference area / length the coefficients are normalised against (set by the
+        // most recent sweep call).
+        public double LastRefArea => _instantCondition.LastRefArea;
+        public double LastRefLength => _instantCondition.LastRefLength;
+        public double LastRefSpan => _instantCondition.LastRefSpan;
+        public double LastMassTonnes => _instantCondition.LastMassTonnes;
+        public Vector3d LastCenterOfMass => _instantCondition.LastCenterOfMass;
+        public IReadOnlyList<double[]> LastPitchMomentRows => _lastPitchMomentRows;
+
+        // Full 2D sweep over explicit Mach x AoA value lists. Each row is
+        //   { mach, aoa_deg, Cl, Cd, Cm, L/D }
+        // computed at the single steady (mach, alpha) condition (no reverse pass).
+        public List<double[]> Sweep2D(
+            List<double> machValues,
+            List<double> aoaValues,
+            double pitch,
+            int flapSetting,
+            bool spoilers,
+            CelestialBody body
+        )
+        {
+            FARAeroUtil.UpdateCurrentActiveBody(body);
+            FARAeroUtil.ResetEditorParts();
+
+            var rows = new List<double[]>(machValues.Count * aoaValues.Count);
+            _lastPitchMomentRows.Clear();
+            var input = new InstantConditionSimInput(0, 0, 0, 0, 0, 0, 0.001, pitch, flapSetting, spoilers);
+            bool first = true;
+
+            foreach (double m0 in machValues)
+            {
+                double mach = m0.NearlyEqual(0) ? 0.001 : m0;
+                foreach (double aoa in aoaValues)
+                {
+                    input.machNumber = mach;
+                    input.alpha = aoa;
+                    _instantCondition.GetClCdCmSteady(input, out InstantConditionSimOutput output, first);
+                    first = false;
+                    double ld = output.Cd != 0 ? output.Cl / output.Cd : 0;
+                    rows.Add(new[] {mach, aoa, output.Cl, output.Cd, output.Cm, ld});
+                    _lastPitchMomentRows.Add(new[]
+                    {
+                        mach, aoa, output.Cm,
+                        _instantCondition.LastRefArea,
+                        _instantCondition.LastRefLength,
+                        output.Cm * _instantCondition.LastRefLength
+                    });
+                }
+            }
+
+            return rows;
+        }
+
+        // Independent yaw-plane pass. alpha=180 and beta=0 is base-first flow;
+        // sweeping a small signed beta keeps Cn referenced to the vehicle yaw axis.
+        // This pass must run only after the
+        // legacy pitch CSV has been completed so wing history cannot change Cl/Cd.
+        // Each row is
+        //   { mach, beta_deg, Cy, Cd, Cn, C_roll, Cl, Cm,
+        //     Sref, Bref, Cn*Bref }
+        public List<double[]> Sweep2DYaw(
+            List<double> machValues,
+            List<double> betaValues,
+            int flapSetting,
+            bool spoilers,
+            CelestialBody body
+        )
+        {
+            FARAeroUtil.UpdateCurrentActiveBody(body);
+            FARAeroUtil.ResetEditorParts();
+
+            var rows = new List<double[]>(machValues.Count * betaValues.Count);
+            var input = new InstantConditionSimInput(180, 0, 0, 0, 0, 0, 0.001, 0, flapSetting, spoilers);
+            try
+            {
+                foreach (double m0 in machValues)
+                {
+                    double mach = m0.NearlyEqual(0) ? 0.001 : m0;
+                    foreach (double beta in betaValues)
+                    {
+                        input.machNumber = mach;
+                        input.beta = beta;
+                        _instantCondition.GetClCdCmSteady(input,
+                                                          out InstantConditionSimOutput output,
+                                                          true,
+                                                          true);
+                        rows.Add(new[]
+                        {
+                            mach, beta, output.Cy, output.Cd, output.Cn, output.C_roll,
+                            output.Cl, output.Cm,
+                            _instantCondition.LastRefArea,
+                            _instantCondition.LastRefSpan,
+                            output.Cn * _instantCondition.LastRefSpan
+                        });
+                    }
+                }
+            }
+            finally
+            {
+                _instantCondition.ResetEditorWingState();
+            }
+
+            return rows;
         }
 
         public GraphData MachNumberSweep(

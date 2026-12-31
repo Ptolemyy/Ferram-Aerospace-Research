@@ -88,6 +88,11 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI
 
         private int _updateRateLimiter;
         public bool VoxelizationUpdateQueued { get; private set; } = true;
+        public long VoxelizationGeneration { get; private set; }
+        public long VoxelizationRequestGeneration { get; private set; }
+        public bool VoxelizationInProgress => _vehicleAero != null && _vehicleAero.Voxelizing;
+        public bool VoxelizationResultPending => _vehicleAero != null && _vehicleAero.CalculationCompleted;
+        private long _activeVoxelizationGeneration;
         private Rect guiRect;
 
         private VehicleAerodynamics _vehicleAero;
@@ -375,6 +380,8 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI
                     voxelWatch.Reset();
 
                     _simManager.UpdateAeroData(_vehicleAero, _wingAerodynamicModel);
+                    VoxelizationGeneration = Math.Max(VoxelizationGeneration,
+                                                      _activeVoxelizationGeneration);
                     UpdateCrossSections();
                     
                     foreach (IDesignConcern designConcern in _customDesignConcerns)
@@ -404,7 +411,27 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI
         {
             if (Instance._updateRateLimiter > FARSettingsScenarioModule.VoxelSettings.minPhysTicksPerUpdate)
                 Instance._updateRateLimiter = FARSettingsScenarioModule.VoxelSettings.minPhysTicksPerUpdate - 2;
+            Instance.VoxelizationRequestGeneration++;
             Instance.VoxelizationUpdateQueued = true;
+        }
+
+        internal void WriteVoxelFixedJson(
+            string path,
+            string craftName,
+            Part rootPart,
+            double physicalMassKg,
+            Vector3d referenceComRoot,
+            List<Part> vehicleParts
+        )
+        {
+            if (_vehicleAero == null)
+                throw new InvalidOperationException("FAR editor aerodynamics is not initialized.");
+            _vehicleAero.WriteVoxelFixedJson(path,
+                                             craftName,
+                                             rootPart,
+                                             physicalMassKg,
+                                             referenceComRoot,
+                                             vehicleParts);
         }
 
         private void RecalculateVoxel()
@@ -452,7 +479,10 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI
                                             FARSettingsScenarioModule.VoxelSettings.numVoxelsControllableVessel,
                                             partList,
                                             _currentGeometryModules))
+            {
+                _activeVoxelizationGeneration = VoxelizationRequestGeneration;
                 return;
+            }
             voxelWatch.Stop();
             voxelWatch.Reset();
             _updateRateLimiter = FARSettingsScenarioModule.VoxelSettings.minPhysTicksPerUpdate - 2;

@@ -60,6 +60,15 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI.Simulation
         public double _maxCrossSectionFromBody;
         public double _bodyLength;
 
+        // Reference quantities and mass state used by the most recent
+        // GetClCdCmSteady call. These expose values the solver already computes;
+        // they do not participate in the aerodynamic calculation.
+        public double LastRefArea;
+        public double LastRefLength;
+        public double LastRefSpan;
+        public double LastMassTonnes;
+        public Vector3d LastCenterOfMass;
+
         private double neededCl;
         public InstantConditionSimOutput iterationOutput;
 
@@ -134,6 +143,8 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI.Simulation
             }
 
             CoM /= mass;
+            LastMassTonnes = mass;
+            LastCenterOfMass = CoM;
 
             // Rodhern: The original reference directions (velocity, liftVector, sideways) did not form an orthonormal
             //  basis. That in turn produced some counterintuitive calculation results, such as coupled yaw and pitch
@@ -143,14 +154,23 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI.Simulation
             //  In dkavolis branch Vector3.Cross() and Vector3d.Normalize() are used explicitly. There is no apparent
             //  benefit to this other than possibly improved readability.
 
+            // NOTE: cos MUST keep its sign (use Math.Cos, not sqrt(1-sin^2)). The old
+            // sqrt form is always >= 0, which collapses the aero-relative flow to the
+            // forward hemisphere: alpha and 180-alpha produce the SAME velocity vector,
+            // so the downstream FARAeroSection never sees rearward flow (cosAoA < 0) and
+            // never switches to the base-first pressure curve (xForcePressureAoA180).
+            // That is why a base-first (alpha ~ 180 deg) sweep mirrored the nose-first Cd
+            // and reported ~0 base drag. For |angle| <= 90 the two forms are identical, so
+            // stock stability/derivative analysis is unaffected; only alpha/beta/phi > 90
+            // (i.e. reversed flow, which the base-first drag export needs) changes.
             double sinAlpha = Math.Sin(input.alpha * Math.PI / 180);
-            double cosAlpha = Math.Sqrt(Math.Max(1 - sinAlpha * sinAlpha, 0));
+            double cosAlpha = Math.Cos(input.alpha * Math.PI / 180);
 
             double sinBeta = Math.Sin(input.beta * Math.PI / 180);
-            double cosBeta = Math.Sqrt(Math.Max(1 - sinBeta * sinBeta, 0));
+            double cosBeta = Math.Cos(input.beta * Math.PI / 180);
 
             double sinPhi = Math.Sin(input.phi * Math.PI / 180);
-            double cosPhi = Math.Sqrt(Math.Max(1 - sinPhi * sinPhi, 0));
+            double cosPhi = Math.Cos(input.phi * Math.PI / 180);
 
             double alphaDot = input.alphaDot * Math.PI / 180;
             double betaDot = input.betaDot * Math.PI / 180;
@@ -249,6 +269,11 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI.Simulation
 
             MAC *= recipArea;
             b_2 *= recipArea;
+            // Reference quantities the coefficients above are normalised against
+            // (matches the stability-derivative panel's S_ref / chord readout).
+            LastRefArea = area;
+            LastRefLength = MAC;
+            LastRefSpan = b_2;
             output.Cl *= recipArea;
             output.Cd *= recipArea;
             output.Cm *= recipArea / MAC;
@@ -284,6 +309,15 @@ namespace FerramAerospaceResearch.FARGUI.FAREditorGUI.Simulation
                                                               0,
                                                               flapSetting,
                                                               spoilers);
+            }
+        }
+
+        public void ResetEditorWingState()
+        {
+            foreach (FARWingAerodynamicModel wing in _wingAerodynamicModel)
+            {
+                if (wing && wing.part)
+                    wing.EditorClClear(true);
             }
         }
 

@@ -71,6 +71,12 @@ namespace FerramAerospaceResearch.FARAeroComponents
         public Vector3 worldSpaceAeroForce;
         public Vector3 worldSpaceTorque;
 
+        public Vector3 lastRawPartLocalForce;
+        public Vector3 lastRawPartLocalTorque;
+        public float lastAppliedDragScalar;
+        public float lastAppliedBodyLiftScalar;
+        public double lastAeroApplyUniversalTime = double.NegativeInfinity;
+
         public Vector3 totalWorldSpaceAeroForce;
 
         private Vector3 partLocalForce;
@@ -161,6 +167,11 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
             partLocalForce = Vector3.zero;
             partLocalTorque = Vector3.zero;
+            lastRawPartLocalForce = Vector3.zero;
+            lastRawPartLocalTorque = Vector3.zero;
+            lastAppliedDragScalar = 0f;
+            lastAppliedBodyLiftScalar = 0f;
+            lastAeroApplyUniversalTime = double.NegativeInfinity;
 
             partLocalAngVel = Vector3.zero;
             partLocalVel = Vector3.zero;
@@ -446,6 +457,12 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 partLocalForce = Vector3.zero;
             if (float.IsNaN(partLocalTorque.sqrMagnitude))
                 partLocalTorque = Vector3.zero;
+
+            lastRawPartLocalForce = partLocalForce;
+            lastRawPartLocalTorque = partLocalTorque;
+            lastAppliedDragScalar = part.dragScalar;
+            lastAppliedBodyLiftScalar = part.bodyLiftScalar;
+            lastAeroApplyUniversalTime = Planetarium.GetUniversalTime();
 
             Vector3 localForceTemp = Vector3.Dot(partLocalVelNorm, partLocalForce) * partLocalVelNorm;
 

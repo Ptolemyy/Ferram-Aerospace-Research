@@ -334,6 +334,31 @@ namespace ferram4
             return zeroLiftCdIncrement;
         }
 
+        public FARWingInteraction GetWingInteraction()
+        {
+            return wingInteraction;
+        }
+
+        public double GetExposedAreaFactor()
+        {
+            return NUFAR_areaExposedFactor;
+        }
+
+        public double GetTotalExposedAreaFactor()
+        {
+            return NUFAR_totalExposedAreaFactor;
+        }
+
+        public double GetAoAMax()
+        {
+            return AoAmax;
+        }
+
+        public double GetEffectiveAspectRatio()
+        {
+            return effective_AR;
+        }
+
         public Vector3d ComputeForceEditor(Vector3d velocityVector, double M, double density)
         {
             velocityEditor = velocityVector;

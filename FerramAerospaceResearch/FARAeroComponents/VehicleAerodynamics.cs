@@ -44,6 +44,7 @@ Copyright 2022, Michael Ferrara, aka Ferram4
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using ferram4;
 using FerramAerospaceResearch.FARPartGeometry;
@@ -70,6 +71,9 @@ namespace FerramAerospaceResearch.FARAeroComponents
         private readonly List<float> weighting = new List<float>();
 
         private VehicleVoxel _voxel;
+        private volatile bool _retainNextVoxelForExport;
+        private volatile bool _retainCurrentVoxelForExport;
+        private FlightExportSnapshot _flightExportSnapshot;
         private VoxelCrossSection[] _vehicleCrossSection = Array.Empty<VoxelCrossSection>();
         private double[] _ductedAreaAdjustment = new double[1];
 
@@ -96,6 +100,11 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
         private List<FARAeroSection> _currentAeroSections = new List<FARAeroSection>();
         private List<FARAeroSection> _newAeroSections = new List<FARAeroSection>();
+        // Unmerged per-slice FAR sections captured during the most recent
+        // geometry pass.  The normal _currentAeroSections list is compressed
+        // for flight performance and is not sufficient for offline replay.
+        private readonly List<FARAeroSection> _rawAeroSectionsForExport =
+            new List<FARAeroSection>();
 
         private List<FARWingAerodynamicModel> _legacyWingModels = new List<FARWingAerodynamicModel>();
 
@@ -136,8 +145,623 @@ namespace FerramAerospaceResearch.FARAeroComponents
             get { return _sectionThickness; }
         }
 
+        internal void WriteVoxelFixedJson(
+            string path,
+            string craftName,
+            Part rootPart,
+            double physicalMassKg,
+            Vector3d referenceComRoot,
+            List<Part> vehicleParts
+        )
+        {
+            VoxelFixedExportData data;
+            lock (this)
+            {
+                if (_voxel == null)
+                    throw new InvalidOperationException("The FAR voxel grid is not available.");
+                if (_currentAeroSections == null || _currentAeroSections.Count == 0)
+                    throw new InvalidOperationException("The FAR aero sections are not available.");
+                if (rootPart == null || rootPart.partTransform == null)
+                    throw new InvalidOperationException("The root part is not available.");
+
+                FlightExportSnapshot frozen = null;
+                if (HighLogic.LoadedSceneIsFlight)
+                {
+                    if (!_retainCurrentVoxelForExport) throw ExportSnapshotChanged();
+                    ValidateFlightExportSnapshot(rootPart, vehicleParts);
+                    frozen = _flightExportSnapshot;
+                    craftName = frozen.craftName;
+                    physicalMassKg = frozen.massKg;
+                }
+                Transform rootTransform = rootPart.partTransform;
+                CanonicalExportFrame canonical = frozen != null ? frozen.canonical
+                    : BuildCanonicalExportFrame(rootTransform, vehicleParts);
+                Matrix4x4 worldToCanonicalRoot = frozen != null ? frozen.worldToRoot
+                    : canonical.rootToCanonical * rootTransform.worldToLocalMatrix;
+                Matrix4x4 voxelLocalToRoot = frozen != null ? frozen.voxelToRoot
+                    : worldToCanonicalRoot * _localToWorldMatrix;
+                var parts = frozen != null ? frozen.parts
+                    : CaptureExportParts(canonical, rootTransform, vehicleParts);
+
+                int lastCrossSection = firstSection + validSectionCount;
+                var crossSections = new List<VoxelCrossSectionExportData>(validSectionCount + 1);
+                for (int index = firstSection; index <= lastCrossSection; index++)
+                {
+                    VoxelCrossSection source = _vehicleCrossSection[index];
+                    var sectionParts = new List<VoxelCrossSectionPartExportData>();
+                    foreach (KeyValuePair<Part, VoxelCrossSection.SideAreaValues> pair in
+                             source.partSideAreaValues.OrderBy(item => item.Key?.persistentId ?? 0))
+                    {
+                        VoxelCrossSection.SideAreaValues area = pair.Value;
+                        sectionParts.Add(new VoxelCrossSectionPartExportData
+                        {
+                            persistentId = pair.Key != null ? pair.Key.persistentId : 0,
+                            sideAreas = new[] {area.iP, area.iN, area.jP, area.jN, area.kP, area.kN},
+                            exposedAreaCount = area.exposedAreaCount,
+                            crossSectionalAreaCount = area.crossSectionalAreaCount
+                        });
+                    }
+                    crossSections.Add(new VoxelCrossSectionExportData
+                    {
+                        index = index,
+                        stableId = "raw_" + index,
+                        terminalCap = index == lastCrossSection,
+                        area = source.area,
+                        centroidRoot = VectorArray(
+                            voxelLocalToRoot.MultiplyPoint3x4(source.centroid)),
+                        secondAreaDerivative = source.secondAreaDeriv,
+                        flatnessRatio = source.flatnessRatio,
+                        flatNormalRoot = VectorArray(
+                            voxelLocalToRoot.MultiplyVector(source.flatNormalVector).normalized),
+                        cpSonicForward = source.cpSonicForward,
+                        cpSonicBackward = source.cpSonicBackward,
+                        parts = sectionParts.ToArray()
+                    });
+                }
+
+                VoxelAeroSectionExportData[] aeroSections = CaptureAeroSections(worldToCanonicalRoot, frozen?.aeroFrames);
+                VoxelAeroSectionExportData[] rawAeroSections = CaptureRawAeroSections(worldToCanonicalRoot, frozen?.aeroFrames);
+                int rawSpan = 0;
+                foreach (VoxelAeroSectionExportData section in aeroSections)
+                    rawSpan += Math.Max(0, section.rawCount);
+                int expectedRawSliceCount = rawAeroSections.Length;
+                bool hasBoundaryCrossSection = crossSections.Count > 0 &&
+                    crossSections[crossSections.Count - 1].terminalCap;
+                if (aeroSections.Length == 0 || rawSpan != expectedRawSliceCount ||
+                    (hasBoundaryCrossSection && expectedRawSliceCount + 1 != crossSections.Count))
+                    throw new InvalidOperationException(
+                        "FAR aero sections changed during VoxelFixed export; retry after the voxel model rebuild completes.");
+
+                data = new VoxelFixedExportData
+                {
+                    exportSource = HighLogic.LoadedSceneIsFlight ? "flight" : "editor",
+                    craftName = craftName,
+                    rootPartPersistentId = rootPart.persistentId,
+                    physicalMassKg = physicalMassKg,
+                    coordinateFrame = "FAR canonical root frame: +Y longitudinal, +X toward gridfin_0, +Z toward gridfin_1; SI units",
+                    canonicalTransverseXRoot = VectorArray(canonical.xRoot),
+                    canonicalTransverseZRoot = VectorArray(canonical.zRoot),
+                    canonicalFrameFromGridFinTags = canonical.fromGridFinTags,
+                    referenceComRoot = frozen != null ? frozen.comRoot
+                        : VectorArray(canonical.rootToCanonical.MultiplyPoint3x4((Vector3)referenceComRoot)),
+                    geometryCaptureUtS = frozen != null ? (double?)frozen.ut : null,
+                    grid = _voxel.CaptureExportData(voxelLocalToRoot),
+                    parts = parts.ToArray(),
+                    crossSections = crossSections.ToArray(),
+                    aeroModel = new VoxelAeroModelExportData
+                    {
+                        length = Length,
+                        sectionThickness = _sectionThickness,
+                        maxCrossSectionArea = _maxCrossSectionArea,
+                        criticalMach = CriticalMach,
+                        sonicDragArea = SonicDragArea,
+                        mainAxisRoot = new[] {0.0, 1.0, 0.0},
+                        canonicalTransverseXRoot = VectorArray(canonical.xRoot),
+                        canonicalTransverseZRoot = VectorArray(canonical.zRoot),
+                        canonicalFrameFromGridFinTags = canonical.fromGridFinTags,
+                        gridFinReferenceAngleDeg = CommonGridFinReferenceAngle(parts),
+                        sections = aeroSections
+                    },
+                    rawAeroSections = rawAeroSections
+                };
+            }
+
+            VoxelFixedJsonWriter.Write(path, data);
+        }
+
+        private static List<VoxelPartExportData> CaptureExportParts(
+            CanonicalExportFrame canonical, Transform rootTransform, List<Part> vehicleParts)
+        {
+            var parts = new List<VoxelPartExportData>();
+            foreach (Part part in vehicleParts.OrderBy(item => item?.persistentId ?? 0))
+            {
+                if (part == null || part.partTransform == null)
+                    continue;
+                bool isGridFin = IsNamedGridFin(part) && part.Modules.Contains<FARControllableSurface>();
+                bool isWing = part.Modules.Contains<FARWingAerodynamicModel>() ||
+                              part.Modules.Contains<FARControllableSurface>();
+                bool isIntake = part.Modules.Contains<ModuleResourceIntake>();
+                bool isEngine = part.Modules.Contains<ModuleEngines>();
+                bool isFuselage = !isWing && !isIntake && !isEngine;
+                FARAeroPartModule aeroModule = part.Modules.GetModule<FARAeroPartModule>();
+                FARControllableSurface finSurface = isGridFin
+                    ? part.Modules.GetModule<FARControllableSurface>() : null;
+                Vector3 partComWorld = part.Rigidbody != null
+                    ? part.Rigidbody.worldCenterOfMass
+                    : part.partTransform.TransformPoint(part.CoMOffset);
+                double dryMassKg = part.mass * 1000.0;
+                double resourceMassKg = part.Resources.Count > 0
+                    ? part.GetResourceMass() * 1000.0 : 0.0;
+                double resourceCapacityKg = 0.0;
+                var resourceNames = new List<string>();
+                foreach (PartResource resource in part.Resources)
+                {
+                    if (resource == null || resource.info == null || resource.maxAmount <= 0.0)
+                        continue;
+                    double density = resource.info.density;
+                    if (density <= 0.0)
+                        continue;
+                    resourceCapacityKg += resource.maxAmount * density * 1000.0;
+                    if (!string.IsNullOrEmpty(resource.resourceName) &&
+                        !resourceNames.Contains(resource.resourceName))
+                        resourceNames.Add(resource.resourceName);
+                }
+                double[] intrinsicInertiaRoot = CaptureIntrinsicInertiaRoot(
+                    part, canonical, rootTransform);
+                parts.Add(new VoxelPartExportData
+                {
+                    persistentId = part.persistentId,
+                    partTag = finSurface != null ? PartNameTag(part) : "",
+                    internalName = part.name ?? "",
+                    displayName = part.partInfo?.title ?? part.name ?? "",
+                    category = isGridFin ? "grid_fin" :
+                               isWing ? "wing" :
+                               isIntake ? "intake" :
+                               isEngine ? "engine" : "fuselage",
+                    isWing = isWing,
+                    isGridFin = isGridFin,
+                    isIntake = isIntake,
+                    isEngine = isEngine,
+                    isFuselage = isFuselage,
+                    hasFarAeroModule = aeroModule != null,
+                    isPhysicsless = part.physicalSignificance == Part.PhysicalSignificance.NONE,
+                    hasAeroForceModifier = aeroModule?.AeroForceModifier != null,
+                    parentPersistentId = part.parent != null ? part.parent.persistentId : 0,
+                    bodyLiftMultiplier = part.bodyLiftMultiplier,
+                    positionRoot = VectorArray(canonical.rootToCanonical.MultiplyPoint3x4(
+                        rootTransform.InverseTransformPoint(part.partTransform.position))),
+                    comRoot = VectorArray(canonical.rootToCanonical.MultiplyPoint3x4(
+                        rootTransform.InverseTransformPoint(partComWorld))),
+                    comVariable = resourceCapacityKg > 1.0e-6,
+                    dryMassKg = dryMassKg,
+                    resourceMassKg = resourceMassKg,
+                    resourceCapacityKg = resourceCapacityKg,
+                    physicsMassKg = part.physicsMass > 0.0
+                        ? part.physicsMass * 1000.0 : dryMassKg + resourceMassKg,
+                    rigidbodyMassKg = part.Rigidbody != null
+                        ? Math.Max(0.0, part.Rigidbody.mass * 1000.0) : 0.0,
+                    inertiaReferenceRoot = part.Rigidbody != null
+                        ? VectorArray(canonical.rootToCanonical.MultiplyPoint3x4(
+                            rootTransform.InverseTransformPoint(part.Rigidbody.position)))
+                        : VectorArray(canonical.rootToCanonical.MultiplyPoint3x4(
+                            rootTransform.InverseTransformPoint(part.partTransform.position))),
+                    intrinsicInertiaRoot = intrinsicInertiaRoot,
+                    intrinsicInertiaValid = intrinsicInertiaRoot != null,
+                    resourceNames = resourceNames.ToArray(),
+                    rightRoot = VectorArray(canonical.rootToCanonical.MultiplyVector(
+                        rootTransform.InverseTransformDirection(part.partTransform.right)).normalized),
+                    upRoot = VectorArray(canonical.rootToCanonical.MultiplyVector(
+                        rootTransform.InverseTransformDirection(part.partTransform.up)).normalized),
+                    forwardRoot = VectorArray(canonical.rootToCanonical.MultiplyVector(
+                        rootTransform.InverseTransformDirection(part.partTransform.forward)).normalized),
+                    currentDeflectionDeg = finSurface != null ? finSurface.CurrentDeflection : 0.0,
+                    referenceDeflectionDeg = finSurface != null ? finSurface.CurrentDeflection : 0.0,
+                    hingeAxisRoot = finSurface != null ? VectorArray(canonical.rootToCanonical.MultiplyVector(
+                        rootTransform.InverseTransformDirection(part.partTransform.right)).normalized) : null
+                });
+            }
+            return parts;
+        }
+
+        // Owned by the retained rebuild. No geometry/mass/transform reads at
+        // write time: flight can translate, rotate or change fuel meanwhile.
+        private sealed class FlightExportSnapshot
+        {
+            internal CanonicalExportFrame canonical;
+            internal Matrix4x4 worldToRoot;
+            internal Matrix4x4 voxelToRoot;
+            internal string craftName;
+            internal uint rootId;
+            internal double massKg;
+            internal double ut;
+            internal double[] comRoot;
+            internal List<VoxelPartExportData> parts;
+            internal readonly Dictionary<FARAeroPartModule, VoxelPartExportFrame> aeroFrames =
+                new Dictionary<FARAeroPartModule, VoxelPartExportFrame>(
+                    ObjectReferenceEqualityComparer<FARAeroPartModule>.Default);
+            internal readonly Dictionary<GeometryPartModule, int> meshVersions =
+                new Dictionary<GeometryPartModule, int>(
+                    ObjectReferenceEqualityComparer<GeometryPartModule>.Default);
+        }
+
+        private FlightExportSnapshot CaptureFlightExportSnapshot(Vessel vessel)
+        {
+            Part root = vessel.rootPart;
+            if (root == null || root.partTransform == null)
+                throw new InvalidOperationException("Flight export root is unavailable.");
+            Transform rootTransform = root.partTransform;
+            CanonicalExportFrame canonical = BuildCanonicalExportFrame(rootTransform, _vehiclePartList);
+            Matrix4x4 worldToRoot = canonical.rootToCanonical * rootTransform.worldToLocalMatrix;
+            var snapshot = new FlightExportSnapshot
+            {
+                canonical = canonical,
+                worldToRoot = worldToRoot,
+                voxelToRoot = worldToRoot * _localToWorldMatrix,
+                craftName = vessel.vesselName,
+                rootId = root.persistentId,
+                massKg = vessel.GetTotalMass() * 1000.0,
+                ut = Planetarium.GetUniversalTime(),
+                comRoot = VectorArray(worldToRoot.MultiplyPoint3x4((Vector3)vessel.CoM)),
+                parts = CaptureExportParts(canonical, rootTransform, _vehiclePartList)
+            };
+            foreach (Part part in _vehiclePartList)
+            {
+                FARAeroPartModule aero = part.Modules.GetModule<FARAeroPartModule>();
+                if (aero == null) continue;
+                snapshot.aeroFrames.Add(aero, new VoxelPartExportFrame(
+                    part.persistentId,
+                    IsNamedGridFin(part) && part.Modules.Contains<FARControllableSurface>()
+                        ? "controllable_fin" : "body",
+                    worldToRoot * part.partTransform.localToWorldMatrix));
+            }
+            foreach (GeometryPartModule module in _currentGeoModules)
+                snapshot.meshVersions.Add(module, module.ExportGeometryVersion);
+            return snapshot;
+        }
+
+        private void ValidateFlightExportSnapshot(Part root, List<Part> currentParts)
+        {
+            FlightExportSnapshot snapshot = _flightExportSnapshot;
+            if (snapshot == null || root.persistentId != snapshot.rootId
+                || currentParts.Count != snapshot.parts.Count)
+                throw ExportSnapshotChanged();
+            foreach (var entry in snapshot.meshVersions)
+                if (entry.Key == null || !entry.Key.Ready
+                    || entry.Key.ExportGeometryVersion != entry.Value)
+                    throw ExportSnapshotChanged();
+
+            Matrix4x4 worldToRoot = snapshot.canonical.rootToCanonical
+                * root.partTransform.worldToLocalMatrix;
+            var byId = currentParts.ToDictionary(part => part.persistentId);
+            foreach (VoxelPartExportData saved in snapshot.parts)
+            {
+                if (!byId.TryGetValue(saved.persistentId, out Part part)
+                    || part == null || part.partTransform == null
+                    || (part.parent != null ? part.parent.persistentId : 0) != saved.parentPersistentId)
+                    throw ExportSnapshotChanged();
+                Matrix4x4 current = worldToRoot * part.partTransform.localToWorldMatrix;
+                if (!VoxelPartExportFrame.MatchesPose(saved, current))
+                    throw ExportSnapshotChanged();
+            }
+        }
+
+        private static InvalidOperationException ExportSnapshotChanged()
+        {
+            // The flight owner recognizes this prefix and requests a fresh
+            // retained rebuild, up to its existing bounded retry limit.
+            return new InvalidOperationException(
+                "FAR aero sections changed during VoxelFixed export: relative part pose, "
+                + "topology or geometry changed. Retry with a settled vessel.");
+        }
+
+        internal void RetainNextVoxelForExport()
+        {
+            _retainNextVoxelForExport = true;
+        }
+
+        internal bool RetainedVoxelReadyForExport =>
+            _retainCurrentVoxelForExport &&
+            !Voxelizing &&
+            CalculationCompleted &&
+            _voxel != null;
+
+        internal void ReleaseRetainedVoxelForExport()
+        {
+            _retainNextVoxelForExport = false;
+            _retainCurrentVoxelForExport = false;
+            if (Voxelizing)
+                return;
+
+            lock (this)
+            {
+                _flightExportSnapshot = null;
+                if (HighLogic.LoadedSceneIsFlight &&
+                    !FARConfig.Voxelization.DebugInFlight &&
+                    !Voxelizing &&
+                    _voxel != null)
+                {
+                    _voxel.CleanupVoxel();
+                    _voxel = null;
+                }
+            }
+        }
+
+        private struct CanonicalExportFrame
+        {
+            internal Matrix4x4 rootToCanonical;
+            internal Vector3 xRoot;
+            internal Vector3 zRoot;
+            internal bool fromGridFinTags;
+        }
+
+        private static CanonicalExportFrame BuildCanonicalExportFrame(
+            Transform rootTransform, IEnumerable<Part> vehicleParts)
+        {
+            Vector3 yRoot = Vector3.up;
+            Vector3 xRoot = Vector3.zero;
+            Vector3 zRoot = Vector3.zero;
+            bool haveX = false;
+            bool haveZ = false;
+            foreach (Part part in vehicleParts ?? Enumerable.Empty<Part>())
+            {
+                if (part == null || part.partTransform == null
+                    || !part.Modules.Contains<FARControllableSurface>())
+                    continue;
+                string tag = PartNameTag(part);
+                if (string.Equals(tag, "gridfin_0",
+                                  StringComparison.OrdinalIgnoreCase))
+                {
+                    xRoot = rootTransform.InverseTransformPoint(
+                        part.partTransform.position);
+                    xRoot -= yRoot * Vector3.Dot(xRoot, yRoot);
+                    haveX = xRoot.sqrMagnitude > 1.0e-8f;
+                }
+                else if (string.Equals(tag, "gridfin_1",
+                                       StringComparison.OrdinalIgnoreCase))
+                {
+                    zRoot = rootTransform.InverseTransformPoint(
+                        part.partTransform.position);
+                    zRoot -= yRoot * Vector3.Dot(zRoot, yRoot);
+                    haveZ = zRoot.sqrMagnitude > 1.0e-8f;
+                }
+            }
+            if (!haveX)
+                xRoot = Vector3.right;
+            xRoot.Normalize();
+            Vector3 zCandidate = zRoot;
+            zRoot = Vector3.Cross(xRoot, yRoot);
+            if (haveZ && Vector3.Dot(zRoot, zCandidate) < 0.0f)
+                zRoot = -zRoot;
+            zRoot.Normalize();
+            xRoot = Vector3.Cross(yRoot, zRoot).normalized;
+            Matrix4x4 transform = Matrix4x4.identity;
+            transform.SetRow(0, new Vector4(xRoot.x, xRoot.y, xRoot.z, 0));
+            transform.SetRow(1, new Vector4(yRoot.x, yRoot.y, yRoot.z, 0));
+            transform.SetRow(2, new Vector4(zRoot.x, zRoot.y, zRoot.z, 0));
+            return new CanonicalExportFrame
+            {
+                rootToCanonical = transform,
+                xRoot = xRoot,
+                zRoot = zRoot,
+                fromGridFinTags = haveX && haveZ
+            };
+        }
+
+        private static string PartNameTag(Part part)
+        {
+            if (part == null)
+                return string.Empty;
+            foreach (PartModule module in part.Modules)
+            {
+                if (module == null || !string.Equals(
+                        module.GetType().Name, "KOSNameTag",
+                        StringComparison.Ordinal))
+                    continue;
+                var field = module.GetType().GetField(
+                    "nameTag",
+                    System.Reflection.BindingFlags.Instance |
+                    System.Reflection.BindingFlags.Public |
+                    System.Reflection.BindingFlags.NonPublic);
+                return (field?.GetValue(module) as string ?? string.Empty).Trim();
+            }
+            return string.Empty;
+        }
+
+        private static double CommonGridFinReferenceAngle(
+            IEnumerable<VoxelPartExportData> parts)
+        {
+            double value = 0.0;
+            bool set = false;
+            foreach (VoxelPartExportData part in parts)
+            {
+                if (part == null || string.IsNullOrEmpty(part.partTag))
+                    continue;
+                if (!set)
+                {
+                    value = part.currentDeflectionDeg;
+                    set = true;
+                }
+                else if (Math.Abs(value - part.currentDeflectionDeg) > 1.0e-6)
+                {
+                    return 0.0;
+                }
+            }
+            return set ? value : 0.0;
+        }
+
+        private static double[] CaptureIntrinsicInertiaRoot(
+            Part part,
+            CanonicalExportFrame canonical,
+            Transform rootTransform)
+        {
+            Rigidbody body = part?.Rigidbody;
+            if (body == null || part.partTransform == null)
+                return null;
+
+            Vector3 principal = body.inertiaTensor;
+            Quaternion principalRotation = body.inertiaTensorRotation;
+            if (!IsFinite(principal) || principal.x < 0.0f
+                || principal.y < 0.0f || principal.z < 0.0f
+                || !IsFinite(principalRotation))
+                return null;
+            float rotationMagnitude = principalRotation.x * principalRotation.x
+                + principalRotation.y * principalRotation.y
+                + principalRotation.z * principalRotation.z
+                + principalRotation.w * principalRotation.w;
+            if (!(rotationMagnitude > 1.0e-12f))
+                return null;
+            principalRotation = Quaternion.Normalize(principalRotation);
+
+            // Match FAR's StabilityDerivCalculator convention.  The rows are
+            // the direction-cosine matrix from principal inertia axes to the
+            // Rigidbody local frame.
+            float x = principalRotation.x;
+            float y = principalRotation.y;
+            float z = principalRotation.z;
+            float w = principalRotation.w;
+            Vector3 row1 = new Vector3(
+                x * x - y * y - z * z + w * w,
+                2.0f * (x * y + z * w),
+                2.0f * (x * z - y * w));
+            Vector3 row2 = new Vector3(
+                2.0f * (x * y - z * w),
+                -x * x + y * y - z * z + w * w,
+                2.0f * (y * z + x * w));
+            Vector3 row3 = new Vector3(
+                2.0f * (x * z + y * w),
+                2.0f * (y * z - x * w),
+                -x * x - y * y + z * z + w * w);
+
+            double[,] local = new double[3, 3];
+            Vector3[] rows = {row1, row2, row3};
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    local[r, c] = principal.x * rows[r].x * rows[c].x
+                        + principal.y * rows[r].y * rows[c].y
+                        + principal.z * rows[r].z * rows[c].z;
+
+            Vector3[] basis =
+            {
+                canonical.rootToCanonical.MultiplyVector(
+                    rootTransform.InverseTransformDirection(part.partTransform.right)).normalized,
+                canonical.rootToCanonical.MultiplyVector(
+                    rootTransform.InverseTransformDirection(part.partTransform.up)).normalized,
+                canonical.rootToCanonical.MultiplyVector(
+                    rootTransform.InverseTransformDirection(part.partTransform.forward)).normalized
+            };
+            double[] result = new double[9];
+            for (int r = 0; r < 3; ++r)
+            {
+                for (int c = 0; c < 3; ++c)
+                {
+                    double value = 0.0;
+                    for (int a = 0; a < 3; ++a)
+                        for (int b = 0; b < 3; ++b)
+                            value += basis[a][r] * local[a, b] * basis[b][c];
+                    // Rigidbody mass is expressed in tonnes in KSP; FAR's
+                    // aggregate inertia code converts the result to kg*m^2.
+                    result[r * 3 + c] = value * 1000.0;
+                }
+            }
+            return result;
+        }
+
+        private static bool IsFinite(Vector3 value)
+        {
+            return !float.IsNaN(value.x) && !float.IsInfinity(value.x)
+                && !float.IsNaN(value.y) && !float.IsInfinity(value.y)
+                && !float.IsNaN(value.z) && !float.IsInfinity(value.z);
+        }
+
+        private static bool IsFinite(Quaternion value)
+        {
+            return !float.IsNaN(value.x) && !float.IsInfinity(value.x)
+                && !float.IsNaN(value.y) && !float.IsInfinity(value.y)
+                && !float.IsNaN(value.z) && !float.IsInfinity(value.z)
+                && !float.IsNaN(value.w) && !float.IsInfinity(value.w);
+        }
+
+        private VoxelAeroSectionExportData[] CaptureAeroSections(
+            Matrix4x4 worldToCanonicalRoot,
+            IReadOnlyDictionary<FARAeroPartModule, VoxelPartExportFrame> frozenParts = null)
+        {
+            var sections = _currentAeroSections
+                .Where(section => section != null)
+                .ToArray();
+            var result = new VoxelAeroSectionExportData[sections.Length];
+            int rawStart = firstSection;
+            for (int index = 0; index < sections.Length; ++index)
+            {
+                VoxelAeroSectionExportData section =
+                    sections[index].CaptureExportData(worldToCanonicalRoot, frozenParts);
+                section.stableId = "aero_" + index;
+                // Store the raw slice ordinal, not the internal FAR array
+                // index. This remains stable when firstSection shifts and
+                // lets offline consumers map compressed sections directly to
+                // cross_sections without guessing the exporter offset.
+                section.rawStartIndex = Math.Max(0, rawStart - firstSection);
+                int requestedRawCount = Math.Max(
+                    1, (int)Math.Round(section.mergeFactor) + 1);
+                int remainingRawCount = Math.Max(
+                    0, firstSection + validSectionCount - rawStart);
+                section.rawCount = Math.Min(
+                    requestedRawCount, remainingRawCount);
+                section.terminalCap = section.rawCount < requestedRawCount
+                    || section.rawCount == 0;
+                // FAR evaluates one terminal boundary section at the end of
+                // the aero list, but there is no voxel slice for that
+                // boundary.  Explicitly encode it as zero raw slices so the
+                // compressed list cannot be mistaken for a real section.
+                rawStart += section.rawCount;
+                result[index] = section;
+            }
+            return result;
+        }
+
+        private VoxelAeroSectionExportData[] CaptureRawAeroSections(
+            Matrix4x4 worldToCanonicalRoot,
+            IReadOnlyDictionary<FARAeroPartModule, VoxelPartExportFrame> frozenParts = null)
+        {
+            // The FAR section loop also creates one terminal boundary entry.
+            // It is represented by the compressed aero section with
+            // raw_count=0, not as a physical raw slice.
+            int physicalSliceCount = Math.Min(
+                _rawAeroSectionsForExport.Count,
+                Math.Max(0, validSectionCount));
+            var result = new VoxelAeroSectionExportData[physicalSliceCount];
+            for (int index = 0; index < result.Length; ++index)
+            {
+                result[index] = _rawAeroSectionsForExport[index]
+                    .CaptureExportData(worldToCanonicalRoot, frozenParts);
+                result[index].stableId = "raw_aero_" + index;
+                result[index].rawStartIndex = index;
+                result[index].rawCount = 1;
+                result[index].terminalCap = false;
+            }
+            return result;
+        }
+
+        private static bool IsNamedGridFin(Part part)
+        {
+            string identity = (part?.name ?? "") + " " + (part?.partInfo?.title ?? "");
+            return identity.IndexOf("grid", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                   identity.IndexOf("fin", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static double[] VectorArray(Vector3 value)
+        {
+            return new[] {(double)value.x, value.y, value.z};
+        }
+
+        private static double[] VectorArray(Vector3d value)
+        {
+            return new[] {value.x, value.y, value.z};
+        }
+
         public void ForceCleanup()
         {
+            _retainNextVoxelForExport = false;
+            _retainCurrentVoxelForExport = false;
             if (_voxel != null)
             {
                 _voxel.CleanupVoxel();
@@ -360,23 +984,35 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
                 _worldToLocalMatrix = worldToLocalMatrix;
                 _localToWorldMatrix = localToWorldMatrix;
-                _vehiclePartList = vehiclePartList;
-                _currentGeoModules = currentGeoModules;
+                // Membership must not change underneath the retained worker.
+                _vehiclePartList = new List<Part>(vehiclePartList);
+                _currentGeoModules = new List<GeometryPartModule>(currentGeoModules);
+                bool captureExport = _retainNextVoxelForExport && vessel != null;
+                _flightExportSnapshot = null;
 
                 _partWorldToLocalMatrixDict.Clear();
 
                 foreach (GeometryPartModule g in _currentGeoModules)
                 {
                     _partWorldToLocalMatrixDict.Add(g.part, new PartTransformInfo(g.part.partTransform));
-                    if (updateGeometryPartModules)
+                    // Explicit flight exports refresh every mesh in the same
+                    // Unity frame as the part transforms, even after setup.
+                    if (updateGeometryPartModules || captureExport)
                         g.UpdateTransformMatrixList(_worldToLocalMatrix);
                 }
+
+                if (captureExport)
+                    _flightExportSnapshot = CaptureFlightExportSnapshot(vessel);
 
                 _vehicleMainAxis = CalculateVehicleMainAxis();
                 //If the voxel still exists, cleanup everything so we can continue;
                 visualizing = false;
 
                 _voxel?.CleanupVoxel();
+                _voxel = null;
+
+                _retainCurrentVoxelForExport = _retainNextVoxelForExport;
+                _retainNextVoxelForExport = false;
 
                 //set flag so that this function can't run again before voxelizing completes and queue voxelizing thread
                 Voxelizing = true;
@@ -414,7 +1050,10 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 finally
                 {
                     //Always, when we finish up, if we're in flight, cleanup the voxel
-                    if (HighLogic.LoadedSceneIsFlight && !FARConfig.Voxelization.DebugInFlight && _voxel != null)
+                    if (HighLogic.LoadedSceneIsFlight &&
+                        !FARConfig.Voxelization.DebugInFlight &&
+                        !_retainCurrentVoxelForExport &&
+                        _voxel != null)
                     {
                         _voxel.CleanupVoxel();
                         _voxel = null;
@@ -429,6 +1068,11 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
         private Vector3 CalculateVehicleMainAxis()
         {
+            // A tagged four-fin vehicle already declares its longitudinal
+            // convention.  Do not let the near-axisymmetric fuselage make
+            // this axis drift with fuel state or fin deployment.
+            if (HasCanonicalGridFinLayout(_vehiclePartList))
+                return Vector3.up;
             Vector3 axis = Vector3.zero;
             var hitParts = new HashSet<Part>();
 
@@ -546,6 +1190,19 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
             //Otherwise, now we need to use axis, since it's obviously not close to anything else
             return axis.normalized;
+        }
+
+        private static bool HasCanonicalGridFinLayout(IEnumerable<Part> parts)
+        {
+            var tags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Part part in parts ?? Enumerable.Empty<Part>())
+            {
+                string tag = PartNameTag(part);
+                if (!string.IsNullOrEmpty(tag))
+                    tags.Add(tag);
+            }
+            return tags.Contains("gridfin_0") && tags.Contains("gridfin_1")
+                && tags.Contains("gridfin_2") && tags.Contains("gridfin_3");
         }
 
         //Smooths out area and area 2nd deriv distributions to deal with noise in the representation
@@ -1123,6 +1780,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
             float lowFinenessRatioBlendFactor = lowFinenessRatioFactor--;
 
             _moduleAndAreasDict.Clear();
+            _rawAeroSectionsForExport.Clear();
 
             var tmpAeroModules =
                 new HashSet<FARAeroPartModule>(ObjectReferenceEqualityComparer<FARAeroPartModule>.Default);
@@ -1501,6 +2159,8 @@ namespace FerramAerospaceResearch.FARAeroComponents
                                                  weighting,
                                                  _partWorldToLocalMatrixDict);
 
+                _rawAeroSectionsForExport.Add(currentSection.CloneForExport());
+
 
                 if (prevSection != null && prevSection.CanMerge(currentSection))
                 {
@@ -1525,10 +2185,13 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 weighting.Clear();
             }
 
-            if (_newAeroSections.Count > aeroSectionIndex + 1) //deal with sections that are unneeded now
+            // aeroSectionIndex is the number of sections produced, including
+            // the final boundary iteration. Keeping index aeroSectionIndex
+            // retains one obsolete section from an earlier voxel rebuild.
+            if (_newAeroSections.Count > aeroSectionIndex)
                 lock (_commonLocker)
                 {
-                    for (int i = _newAeroSections.Count - 1; i > aeroSectionIndex; --i)
+                    for (int i = _newAeroSections.Count - 1; i >= aeroSectionIndex; --i)
                     {
                         FARAeroSection unusedSection = _newAeroSections[i];
                         _newAeroSections.RemoveAt(i);
@@ -2070,7 +2733,11 @@ namespace FerramAerospaceResearch.FARAeroComponents
             double prevArea = 0;
             double invSectionThickness = 1 / sectionThickness;
 
-            for (int i = 0; i < crossSections.Length; i++)
+            // The backing array is reused after staging and voxel-resolution
+            // changes. Only the current body's slices belong to this model;
+            // old derivatives outside that range must not lower CriticalMach.
+            int lastSection = firstSection + validSectionCount;
+            for (int i = firstSection; i <= lastSection; i++)
             {
                 double currentArea = crossSections[i].area;
                 double absRateOfChange = Math.Abs(currentArea - prevArea) * invSectionThickness;
@@ -2079,6 +2746,11 @@ namespace FerramAerospaceResearch.FARAeroComponents
                 prevArea = currentArea;
                 maxSecondDeriv = Math.Max(maxSecondDeriv, Math.Abs(crossSections[i].secondAreaDeriv));
             }
+
+            // Preserve the final area drop into empty air without reading a
+            // potentially stale cell after the current body's boundary.
+            maxAbsRateOfChange = Math.Max(maxAbsRateOfChange,
+                                         Math.Abs(prevArea) * invSectionThickness);
 
             double maxCritMachAdjustmentFactor =
                 2 * _maxCrossSectionArea + 5 * (0.5 * maxAbsRateOfChange + 0.3 * maxSecondDeriv);

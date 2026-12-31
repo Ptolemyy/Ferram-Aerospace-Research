@@ -376,6 +376,27 @@ namespace FerramAerospaceResearch.FARGUI.FARFlightGUI
                     flightDataLogger.StopLogging();
             }
 
+            bool guiWasEnabled = GUI.enabled;
+            GUI.enabled = guiWasEnabled && !_vesselAero.FlightVoxelExportPending;
+            if (GUILayout.Button(
+                    _vesselAero.FlightVoxelExportPending
+                        ? "Flight VoxelFixed: exporting..."
+                        : "Flight VoxelFixed -> JSON",
+                    buttonStyle,
+                    GUILayout.ExpandWidth(true)))
+                _vesselAero.RequestFlightVoxelFixedExport();
+            GUI.enabled = guiWasEnabled;
+
+            if (GUILayout.Button("Flight FinFixed -> JSON",
+                                 buttonStyle,
+                                 GUILayout.ExpandWidth(true)))
+                _vesselAero.ExportFlightFinFixedJson();
+
+            if (GUILayout.Button("Flight WingFixed -> JSON",
+                                 buttonStyle,
+                                 GUILayout.ExpandWidth(true)))
+                _vesselAero.ExportFlightWingFixedJson();
+
             flightDataLogger.Period =
                 GUIUtils.TextEntryForInt(LocalizerExtensions.Get("FARFlightGUIFltLogPeriod"),
                                          150,

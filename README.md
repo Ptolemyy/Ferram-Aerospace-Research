@@ -1,3 +1,7 @@
+# Flight export branch
+
+See [flight build and test instructions](FLIGHT.md) before installing. This branch adds sweep, VoxelFixed, FinFixed and WingFixed export for KSP 1.12.5. Rebuild the plugin from source for these features.
+
 # Ferram Aerospace Research Continued v0.16.1.2 "Marangoni"
 
 [![Build](https://github.com/dkavolis/Ferram-Aerospace-Research/actions/workflows/package.yml/badge.svg?branch=master)](https://github.com/dkavolis/Ferram-Aerospace-Research/actions/workflows/package.yml)  
